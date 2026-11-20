@@ -25,6 +25,7 @@ langchain-google-genai==4.5.2
 langchain-protocol==0.0.22
 langsmith==0.15.1
 mangum==0.22.0
+numpy==2.5.5
 opentelemetry-api==1.45.2
 orjson==3.13.0
 packaging==26.3
