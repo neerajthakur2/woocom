@@ -37,7 +37,7 @@ def sync_woocommerce_products() -> int:
 
     products = wcapi.get(
         "products",
-        params={"status": "publish", "per_page": 30, "page": 1}
+        params={"status": "publish", "per_page": 70, "page": 1}
     ).json()
 
     if isinstance(products, list):
