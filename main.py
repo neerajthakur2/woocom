@@ -116,6 +116,6 @@ def ask_store(req: AskRequest):
         else "".join(b["text"] for b in response.content if b.get("type") == "text")
     )
     return {"answer": answer}
-#add lambda
+#add lambda now
 # AWS Lambda entry point
 handler = Mangum(app, lifespan="off")
