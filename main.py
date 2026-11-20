@@ -11,7 +11,7 @@ from woocommerce import API
 from langchain_core.documents import Document
 from langchain_core.prompts import ChatPromptTemplate
 from langchain_community.vectorstores import FAISS
-from langchain_huggingface import HuggingFaceEndpointEmbeddings
+from langchain_cohere import CohereEmbeddings
 from langchain_openai import ChatOpenAI
 
 load_dotenv(override=True)
@@ -31,11 +31,10 @@ wcapi = API(
 )
 
 # Uses HUGGINGFACEHUB_API_TOKEN from environment variables automatically
-embeddings = HuggingFaceEndpointEmbeddings(
-    model="sentence-transformers/all-MiniLM-L6-v2",
-    huggingfacehub_api_token=os.getenv("HUGGINGFACEHUB_API_TOKEN"),
+embeddings = CohereEmbeddings(
+    model="embed-english-light-v3.0",
+    cohere_api_key=os.getenv("COHERE_API_KEY"),
 )
-
 # Fixed base_url to Groq's OpenAI-compatible API endpoint
 llm = ChatOpenAI(
     model="llama-3.3-70b-versatile",
