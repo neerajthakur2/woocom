@@ -75,7 +75,8 @@ app = FastAPI(lifespan=lifespan)
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:4200"],
+    allow_origins=["http://localhost:4200",
+                   "https://woocom-9jo2.onrender.com"],
     allow_methods=["*"],
     allow_headers=["*"],
 )
