@@ -22,7 +22,7 @@ wcapi = API(
 )
 
 embeddings = GoogleGenerativeAIEmbeddings(model="models/gemini-embedding-001")
-llm = ChatGoogleGenerativeAI(model="gemini-3.5-flash-lite")
+llm = ChatGoogleGenerativeAI(model="gemini-3.8-flash")
 vector_store: InMemoryVectorStore | None = None
 
 
