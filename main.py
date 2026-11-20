@@ -99,7 +99,9 @@ class AskRequest(BaseModel):
 def trigger_sync():
     count = sync_woocommerce_products()
     return {"status": "synced", "products_indexed": count}
-
+@app.get("/test")
+def home():
+    return "All is OK"
 
 @app.post("/ask")
 def ask_store(req: AskRequest):
