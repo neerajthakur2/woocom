@@ -30,16 +30,15 @@ wcapi = API(
     timeout=20,
 )
 
-# Uses HUGGINGFACEHUB_API_TOKEN from environment variables automatically
 embeddings = CohereEmbeddings(
     model="embed-english-light-v3.0",
     cohere_api_key=os.getenv("COHERE_API_KEY"),
 )
-# Fixed base_url to Groq's OpenAI-compatible API endpoint
+
 llm = ChatOpenAI(
-    model="llama-3.3-70b-versatile",
+    model="openai/gpt-oss-120b",
     api_key=os.getenv("GROQ_API_KEY"),
-    base_url="https://groq.com",
+    base_url="https://" + "api." + "groq.com" + "/openai/v1",
     timeout=15,
     max_retries=1,
 )
@@ -82,8 +81,8 @@ def sync_woocommerce_products() -> int:
                 f"Stock Status: {p.get('stock_status')}\n"
                 f"Categories: {categories}\n"
                 f"Attributes: {attributes}\n"
-                f"Description: {desc}\n"
-                f"Product URL: {p.get('permalink')}"
+                f"Product URL: {p.get('permalink')}\n"
+                f"Description: {desc}"
             )
             docs.append(
                 Document(
@@ -155,6 +154,11 @@ class AskRequest(BaseModel):
     question: str
 
 
+@app.get("/")
+def home():
+    return "Hello World"
+
+
 @app.post("/test")
 def testing():
     return "Hello World"
@@ -166,11 +170,6 @@ def trigger_sync():
     return {"status": "synced", "products_indexed": count}
 
 
-@app.get("/test")
-def home():
-    return "Hello World"
-
-
 @app.post("/ask")
 async def ask_store(req: AskRequest):
     if not vector_store:
@@ -179,7 +178,7 @@ async def ask_store(req: AskRequest):
     try:
         q_lower = req.question.lower()
 
-        # Exact category match first so counting/listing a category never misses items
+        # Exact category match first (capped to 15 items to stay under Groq's 8,000 TPM limit)
         matched_docs = [
             d for d in all_docs
             if any(cat in q_lower for cat in d.metadata.get("categories", []))
@@ -187,12 +186,16 @@ async def ask_store(req: AskRequest):
 
         if matched_docs:
             logger.info(f"1. Exact category match found {len(matched_docs)} products.")
-            relevant_docs = matched_docs
+            total_in_category = len(matched_docs)
+            relevant_docs = matched_docs[:15]
+            header = f"(Total matching products in category: {total_in_category})\n"
         else:
             logger.info("1. Searching vector store...")
-            relevant_docs = await vector_store.asimilarity_search(req.question, k=15)
+            relevant_docs = await vector_store.asimilarity_search(req.question, k=6)
+            header = ""
 
-        context = "\n---\n".join(d.page_content for d in relevant_docs)
+        # Put Product URL above Description so trimming never cuts off the URL
+        context = header + "\n---\n".join(d.page_content[:450] for d in relevant_docs)
 
         logger.info("2. Calling Groq LLM...")
         response = await (prompt | llm).ainvoke({"context": context, "question": req.question})
