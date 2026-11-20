@@ -1,4 +1,5 @@
 import os
+import pickle
 import logging
 from contextlib import asynccontextmanager
 from bs4 import BeautifulSoup
@@ -9,14 +10,17 @@ from pydantic import BaseModel
 from woocommerce import API
 from langchain_core.documents import Document
 from langchain_core.prompts import ChatPromptTemplate
-from langchain_core.vectorstores import InMemoryVectorStore
-from langchain_google_genai import GoogleGenerativeAIEmbeddings
+from langchain_community.vectorstores import FAISS
+from langchain_huggingface import HuggingFaceEndpointEmbeddings
 from langchain_openai import ChatOpenAI
 
 load_dotenv(override=True)
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
+
+FAISS_INDEX_PATH = "faiss_index"
+DOCS_CACHE_PATH = "docs_cache.pkl"
 
 wcapi = API(
     url=os.getenv("WOO_URL"),
@@ -26,11 +30,13 @@ wcapi = API(
     timeout=20,
 )
 
-embeddings = GoogleGenerativeAIEmbeddings(
-    model="models/gemini-embedding-001",
-    request_timeout=15,
+# Uses HUGGINGFACEHUB_API_TOKEN from environment variables automatically
+embeddings = HuggingFaceEndpointEmbeddings(
+    model="sentence-transformers/all-MiniLM-L6-v2",
+    huggingfacehub_api_token=os.getenv("HUGGINGFACEHUB_API_TOKEN"),
 )
 
+# Fixed base_url to Groq's OpenAI-compatible API endpoint
 llm = ChatOpenAI(
     model="llama-3.3-70b-versatile",
     api_key=os.getenv("GROQ_API_KEY"),
@@ -39,7 +45,7 @@ llm = ChatOpenAI(
     max_retries=1,
 )
 
-vector_store: InMemoryVectorStore | None = None
+vector_store: FAISS | None = None
 all_docs: list[Document] = []
 
 
@@ -48,7 +54,7 @@ def clean_html(raw_html: str) -> str:
 
 
 def sync_woocommerce_products() -> int:
-    """Fetch ALL published WooCommerce products across pages and build the vector store."""
+    """Fetch ALL published WooCommerce products, build FAISS index, and save to disk."""
     global vector_store, all_docs
     docs: list[Document] = []
     page = 1
@@ -95,15 +101,32 @@ def sync_woocommerce_products() -> int:
         page += 1
 
     all_docs = docs
-    vector_store = InMemoryVectorStore.from_documents(docs, embeddings)
+    if docs:
+        vector_store = FAISS.from_documents(docs, embeddings)
+        vector_store.save_local(FAISS_INDEX_PATH)
+        with open(DOCS_CACHE_PATH, "wb") as f:
+            pickle.dump(all_docs, f)
+
     return len(docs)
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    logger.info("Syncing WooCommerce products on startup...")
-    count = sync_woocommerce_products()
-    logger.info(f"Indexed {count} WooCommerce products into RAG!")
+    global vector_store, all_docs
+    if os.path.exists(FAISS_INDEX_PATH) and os.path.exists(DOCS_CACHE_PATH):
+        logger.info("Loading existing FAISS index and docs from disk...")
+        vector_store = FAISS.load_local(
+            FAISS_INDEX_PATH,
+            embeddings,
+            allow_dangerous_deserialization=True,
+        )
+        with open(DOCS_CACHE_PATH, "rb") as f:
+            all_docs = pickle.load(f)
+        logger.info(f"Loaded {len(all_docs)} cached WooCommerce products!")
+    else:
+        logger.info("No local index found. Syncing WooCommerce products on startup...")
+        count = sync_woocommerce_products()
+        logger.info(f"Indexed {count} WooCommerce products into RAG!")
     yield
 
 
@@ -111,7 +134,7 @@ app = FastAPI(lifespan=lifespan)
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["https://lanesofindia.com"],  # Or ["*"] while testing
+    allow_origins=["https://lanesofindia.com"],
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -131,17 +154,23 @@ prompt = ChatPromptTemplate.from_messages([
 
 class AskRequest(BaseModel):
     question: str
+
+
 @app.post("/test")
 def testing():
     return "Hello World"
+
 
 @app.post("/sync")
 def trigger_sync():
     count = sync_woocommerce_products()
     return {"status": "synced", "products_indexed": count}
-@app.get("/")
+
+
+@app.get("/test")
 def home():
     return "Hello World"
+
 
 @app.post("/ask")
 async def ask_store(req: AskRequest):
