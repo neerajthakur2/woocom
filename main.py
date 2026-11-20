@@ -1,17 +1,22 @@
 import os
+import logging
 from contextlib import asynccontextmanager
 from bs4 import BeautifulSoup
 from dotenv import load_dotenv
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 from woocommerce import API
 from langchain_core.documents import Document
 from langchain_core.prompts import ChatPromptTemplate
 from langchain_core.vectorstores import InMemoryVectorStore
-from langchain_google_genai import ChatGoogleGenerativeAI, GoogleGenerativeAIEmbeddings
-from mangum import Mangum
+from langchain_google_genai import GoogleGenerativeAIEmbeddings
+from langchain_openai import ChatOpenAI
+
 load_dotenv(override=True)
+
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger(__name__)
 
 wcapi = API(
     url=os.getenv("WOO_URL"),
@@ -21,9 +26,21 @@ wcapi = API(
     timeout=20,
 )
 
-embeddings = GoogleGenerativeAIEmbeddings(model="models/gemini-embedding-001")
-llm = ChatGoogleGenerativeAI(model="gemini-3.8-flash")
+embeddings = GoogleGenerativeAIEmbeddings(
+    model="models/gemini-embedding-001",
+    request_timeout=15,
+)
+
+llm = ChatOpenAI(
+    model="llama-3.3-70b-versatile",
+    api_key=os.getenv("GROQ_API_KEY"),
+    base_url="https://groq.com",
+    timeout=15,
+    max_retries=1,
+)
+
 vector_store: InMemoryVectorStore | None = None
+all_docs: list[Document] = []
 
 
 def clean_html(raw_html: str) -> str:
@@ -31,18 +48,23 @@ def clean_html(raw_html: str) -> str:
 
 
 def sync_woocommerce_products() -> int:
-    """Fetch 20 published WooCommerce products for quick testing."""
-    global vector_store
+    """Fetch ALL published WooCommerce products across pages and build the vector store."""
+    global vector_store, all_docs
     docs: list[Document] = []
+    page = 1
 
-    products = wcapi.get(
-        "products",
-        params={"status": "publish", "per_page": 70, "page": 1}
-    ).json()
+    while True:
+        products = wcapi.get(
+            "products",
+            params={"status": "publish", "per_page": 100, "page": page}
+        ).json()
 
-    if isinstance(products, list):
+        if not isinstance(products, list) or len(products) == 0:
+            break
+
         for p in products:
-            categories = ", ".join(c["name"] for c in p.get("categories", []))
+            cat_list = [c["name"] for c in p.get("categories", [])]
+            categories = ", ".join(cat_list)
             attributes = ", ".join(
                 f"{a['name']}: {', '.join(a.get('options', []))}"
                 for a in p.get("attributes", [])
@@ -58,16 +80,30 @@ def sync_woocommerce_products() -> int:
                 f"Description: {desc}\n"
                 f"Product URL: {p.get('permalink')}"
             )
-            docs.append(Document(page_content=content, metadata={"product_id": p.get("id")}))
+            docs.append(
+                Document(
+                    page_content=content,
+                    metadata={
+                        "product_id": p.get("id"),
+                        "categories": [c.lower() for c in cat_list],
+                    },
+                )
+            )
 
+        if len(products) < 100:
+            break
+        page += 1
+
+    all_docs = docs
     vector_store = InMemoryVectorStore.from_documents(docs, embeddings)
     return len(docs)
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    logger.info("Syncing WooCommerce products on startup...")
     count = sync_woocommerce_products()
-    print(f"Indexed {count} WooCommerce products into RAG!")
+    logger.info(f"Indexed {count} WooCommerce products into RAG!")
     yield
 
 
@@ -75,9 +111,8 @@ app = FastAPI(lifespan=lifespan)
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:4200",
-                   "https://woocom-9jo2.onrender.com",
-                   "https://lanesofindia.com"],
+    allow_origins=["https://lanesofindia.com"],  # Or ["*"] while testing
+    allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )
@@ -86,8 +121,9 @@ prompt = ChatPromptTemplate.from_messages([
     (
         "system",
         "You are a helpful store shopping assistant. Recommend products and answer questions "
-        "using ONLY the WooCommerce catalog below. Always include the Product URL and price when "
-        "recommending an item. If nothing matches, say so politely.\n\nCatalog:\n{context}"
+        "using ONLY the WooCommerce catalog below. When asked how many products exist in a "
+        "category, give the exact count and list them with their Product URL and price. "
+        "If nothing matches, say so politely.\n\nCatalog:\n{context}"
     ),
     ("human", "{question}")
 ])
@@ -95,28 +131,46 @@ prompt = ChatPromptTemplate.from_messages([
 
 class AskRequest(BaseModel):
     question: str
-
+@app.post("/test")
+def testing():
+    return "Hello World"
 
 @app.post("/sync")
 def trigger_sync():
     count = sync_woocommerce_products()
     return {"status": "synced", "products_indexed": count}
-@app.get("/test")
+@app.get("/")
 def home():
-    return "All is OK"
+    return "Hello World"
 
 @app.post("/ask")
-def ask_store(req: AskRequest):
+async def ask_store(req: AskRequest):
     if not vector_store:
         return {"answer": "Catalog is still loading. Please try again in a moment."}
 
-    relevant_docs = vector_store.similarity_search(req.question, k=10)
-    context = "\n---\n".join(d.page_content for d in relevant_docs)
+    try:
+        q_lower = req.question.lower()
 
-    response = (prompt | llm).invoke({"context": context, "question": req.question})
-    answer = (
-        response.content
-        if isinstance(response.content, str)
-        else "".join(b["text"] for b in response.content if b.get("type") == "text")
-    )
-    return {"answer": answer}
+        # Exact category match first so counting/listing a category never misses items
+        matched_docs = [
+            d for d in all_docs
+            if any(cat in q_lower for cat in d.metadata.get("categories", []))
+        ]
+
+        if matched_docs:
+            logger.info(f"1. Exact category match found {len(matched_docs)} products.")
+            relevant_docs = matched_docs
+        else:
+            logger.info("1. Searching vector store...")
+            relevant_docs = await vector_store.asimilarity_search(req.question, k=15)
+
+        context = "\n---\n".join(d.page_content for d in relevant_docs)
+
+        logger.info("2. Calling Groq LLM...")
+        response = await (prompt | llm).ainvoke({"context": context, "question": req.question})
+
+        logger.info("3. Returning response.")
+        return {"answer": response.content}
+    except Exception as e:
+        logger.error(f"Error in /ask: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
