@@ -42,6 +42,7 @@ llm = ChatOpenAI(
     base_url="https://groq.com",
     timeout=15,
     max_retries=1,
+    use_responses_api=False,
 )
 
 vector_store: FAISS | None = None
