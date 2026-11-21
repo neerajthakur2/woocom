@@ -10,12 +10,11 @@ from fastapi.middleware.cors import CORSMiddleware
 from langchain_cohere import CohereEmbeddings
 from langchain_community.vectorstores import FAISS
 from langchain_core.documents import Document
-from langchain_core.prompts import ChatPromptTemplate
-from langchain_openai import ChatOpenAI
+from openai import AsyncOpenAI
 from pydantic import BaseModel
 from woocommerce import API
 
-load_dotenv(override=True)
+load_dotenv()
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
@@ -36,13 +35,11 @@ embeddings = CohereEmbeddings(
     cohere_api_key=os.getenv("COHERE_API_KEY"),
 )
 
-llm = ChatOpenAI(
-    model="openai/gpt-oss-120b",
+groq_client = AsyncOpenAI(
     api_key=os.getenv("GROQ_API_KEY"),
-    base_url="https://groq.com",
-    timeout=15,
+    base_url="https://api.groq.com/openai/v1",
+    timeout=15.0,
     max_retries=1,
-    use_responses_api=False,
 )
 
 vector_store: FAISS | None = None
@@ -148,20 +145,6 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-prompt = ChatPromptTemplate.from_messages([
-    (
-        "system",
-        (
-            "You are a helpful store shopping assistant. Recommend products and"
-            " answer questions using ONLY the WooCommerce catalog below. When"
-            " asked how many products exist in a category, give the exact count"
-            " and list them with their Product URL and price. If nothing"
-            " matches, say so politely.\n\nCatalog:\n{context}"
-        ),
-    ),
-    ("human", "{question}"),
-])
-
 
 class AskRequest(BaseModel):
   question: str
@@ -218,12 +201,29 @@ async def ask_store(req: AskRequest):
     )
 
     logger.info("2. Calling Groq LLM...")
-    response = await (prompt | llm).ainvoke(
-        {"context": context, "question": req.question}
+    system_prompt = (
+        "You are a helpful store shopping assistant. Recommend products and"
+        " answer questions using ONLY the WooCommerce catalog below. When asked"
+        " how many products exist in a category, give the exact count and list"
+        " them with their Product URL and price. If nothing matches, say so"
+        f" politely.\n\nCatalog:\n{context}"
+    )
+
+    chat_completion = await groq_client.chat.completions.create(
+        model="openai/gpt-oss-120b",
+        messages=[
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": req.question},
+        ],
     )
 
     logger.info("3. Returning response.")
-    return {"answer": response.content}
+    return {"answer": chat_completion.choices[0].message.content}
   except Exception as e:
+    import traceback
+
+    traceback.print_exc()
+
     logger.error(f"Error in /ask: {e}")
     raise HTTPException(status_code=500, detail=str(e))
+
